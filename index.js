@@ -1,161 +1,158 @@
 'use strict';
-var Service, Characteristic;
-let huejay = require('huejay');
 
+const https = require('https');
 
-module.exports = function (homebridge) {
-    Service = homebridge.hap.Service;
-    Characteristic = homebridge.hap.Characteristic;
-    homebridge.registerAccessory("homebridge-huesensors", "HueSensors", HueSensorsAccessory);
-}
+// The Hue Bridge uses a self-signed TLS certificate. We create a dedicated
+// agent that skips verification, used only for requests in this plugin.
+const hueAgent = new https.Agent({ rejectUnauthorized: false });
 
-
-function HueSensorsAccessory(log, config) {
-    this.log = log;
-    this.filter = config["filter"];
-    this.clients = [];
-    for (let bridge of config["bridges"]) {
-
-        var newBridge = new huejay.Client({
-            host: bridge.IP,
-            port: 80,               // Optional
-            username: bridge.username,
-            timeout: 15000,            // Optional, timeout in milliseconds (15000 is the default)
-        });
-
-        this.clients.push(newBridge);
-
-    }
-
-}
-
-HueSensorsAccessory.prototype = {
-
-    setState: function (state) {
-        for (let client of this.clients) {
-
-            client.sensors.getAll()
-                .then(sensors => {
-                    for (let sensor of sensors) {
-
-                        //only check for sensors specified in the config
-                        if (this.filter.indexOf(sensor.name) > -1) {
-
-                            if (sensor.type == "ZLLPresence") {
-
-                                sensor.config.on = state;
-                                client.sensors.save(sensor);
-
-                                this.log(`Sensor [${sensor.id}]: ${sensor.name} On: ${sensor.config.on}`);
-
-                            }
-                        }
-                    }
-                })
-                .catch(error => {
-                    console.log(error.stack);
-                });
-        }
-    },
-
-    checkBridges: function (callback) {
-        
-        var promises = [];
-        
-        for (let client of this.clients) {
-
-            promises.push(new Promise((resolve, reject) => {
-                
-                var sensorsON = true;
-                client.sensors.getAll()
-                    .then(sensors => {
-                        for (let sensor of sensors) {
-
-                            //only check for sensors specified in the config
-                            if (this.filter.indexOf(sensor.name) > -1) {
-
-                                if (sensor.type == "ZLLPresence") {
-
-                                    this.log(`Sensor [${sensor.id}]: ${sensor.name} On: ${sensor.config.on}`);
-
-                                    //at least one sensor is off, so return off
-                                    if (sensor.config.on == false) {
-                                        sensorsON = false;
-                                        this.log("A sensor is OFF: " + sensor.name);
-                                    }
-
-                                }
-                            }
-                        }
-
-                        //this.log("finished bridge: " + client.username);
-                        resolve(sensorsON);
-
-                    })
-                    .catch(error => {
-                        console.log(error.stack);
-                        reject(error.stack);
-                    });
-                
-            }));
-
-        }
-
-        Promise.all(promises).then(values => {
-
-            if (values.indexOf(false) > -1) {
-                callback(false);
-            } else {
-                callback(true);
-            }
-
-        })
-
-    },
-
-    getPowerState: function (callback) {
-        this.checkBridges(function (retval) {
-            if (retval) {
-                console.log("all on");
-                callback(null, 1);
-            } else {
-                console.log("at least one off");
-                callback(null, 0);
-            }
-        });
-    },
-
-    setPowerState: function (powerOn, callback) {
-        if (powerOn) {
-            //turn on
-            this.setState(true);
-            callback();
-        } else {
-            //turn off
-            this.setState(false);
-            callback();
-        }
-    },
-
-
-    identify: function (callback) {
-        this.log("Identify requested!");
-        callback(); // success
-    },
-
-    getServices: function () {
-        var informationService = new Service.AccessoryInformation();
-        informationService
-            .setCharacteristic(Characteristic.Manufacturer, "HueSensors Manufacturer")
-            .setCharacteristic(Characteristic.Model, "HueSensors Model")
-            .setCharacteristic(Characteristic.SerialNumber, "HueSensors Serial Number");
-
-        var switchService = new Service.Switch(this.name);
-        switchService
-            .getCharacteristic(Characteristic.On)
-            .on('get', this.getPowerState.bind(this))
-            .on('set', this.setPowerState.bind(this));
-
-        return [switchService];
-    }
+module.exports = (api) => {
+    api.registerAccessory('HueSensors', HueSensorsAccessory);
 };
+
+
+class HueSensorsAccessory {
+
+    constructor(log, config, api) {
+        this.log    = log;
+        this.config = config;
+        this.api    = api;
+
+        this.Service        = api.hap.Service;
+        this.Characteristic = api.hap.Characteristic;
+
+        this.filter  = config['filter'];   // e.g. ["Living Room Sensor"]
+        this.bridges = config['bridges'];  // e.g. [{IP, username}]
+    }
+
+
+    // ─── Hue API v2 helpers ──────────────────────────────────────────────────
+
+    hueRequest(bridge, method, path, body = null) {
+        return new Promise((resolve, reject) => {
+            const bodyStr = body ? JSON.stringify(body) : null;
+
+            const options = {
+                hostname: bridge.IP,
+                port:     443,
+                path:     `/clip/v2${path}`,
+                method:   method,
+                headers:  {
+                    'hue-application-key': bridge.username,
+                    'Content-Type':        'application/json',
+                    ...(bodyStr ? { 'Content-Length': Buffer.byteLength(bodyStr) } : {}),
+                },
+                agent: hueAgent,
+            };
+
+            const req = https.request(options, (res) => {
+                let raw = '';
+                res.on('data', chunk => raw += chunk);
+                res.on('end', () => {
+                    try {
+                        const parsed = JSON.parse(raw);
+                        if (parsed.errors && parsed.errors.length > 0) {
+                            reject(new Error(parsed.errors[0].description));
+                        } else {
+                            resolve(parsed.data || []);
+                        }
+                    } catch (e) {
+                        reject(new Error(`Failed to parse bridge response: ${raw}`));
+                    }
+                });
+            });
+
+            req.on('error', reject);
+            if (bodyStr) req.write(bodyStr);
+            req.end();
+        });
+    }
+
+    async getFilteredMotionSensors(bridge) {
+        const [devices, motions] = await Promise.all([
+            this.hueRequest(bridge, 'GET', '/resource/device'),
+            this.hueRequest(bridge, 'GET', '/resource/motion'),
+        ]);
+
+        const deviceNames = {};
+        for (const device of devices) {
+            deviceNames[device.id] = device.metadata?.name;
+        }
+
+        const matched = [];
+        for (const motion of motions) {
+            const ownerName = deviceNames[motion.owner?.rid];
+            if (ownerName && this.filter.includes(ownerName)) {
+                matched.push({
+                    bridge,
+                    motionId: motion.id,
+                    name:     ownerName,
+                    enabled:  motion.enabled,
+                });
+            }
+        }
+        return matched;
+    }
+
+    async getAllFilteredMotionSensors() {
+        const results = await Promise.all(
+            this.bridges.map(bridge => this.getFilteredMotionSensors(bridge))
+        );
+        return results.flat();
+    }
+
+
+    // ─── Homebridge lifecycle ────────────────────────────────────────────────
+
+    getServices() {
+        const { Service, Characteristic } = this;
+
+        const informationService = new Service.AccessoryInformation();
+        informationService
+            .setCharacteristic(Characteristic.Manufacturer, 'Signify')
+            .setCharacteristic(Characteristic.Model,        'Hue Motion Sensor')
+            .setCharacteristic(Characteristic.SerialNumber, this.config.serialNumber || `huesensors-${this.config.name || 'Hue Sensors'}`);
+
+        const switchService = new Service.Switch(this.config.name || 'Hue Sensors');
+
+        switchService.getCharacteristic(Characteristic.On)
+            .onGet(async () => {
+                const sensors = await this.getAllFilteredMotionSensors();
+                if (sensors.length === 0) {
+                    this.log.warn('No matching sensors found — check filter names match the Hue app exactly');
+                    return false;
+                }
+                const allOn = sensors.every(s => s.enabled);
+                for (const sensor of sensors) {
+                    this.log(`Sensor "${sensor.name}": enabled=${sensor.enabled}`);
+                }
+                return allOn;
+            })
+            .onSet(async (value) => {
+                this.log(`Setting all filtered sensors to enabled=${value}`);
+                const sensors = await this.getAllFilteredMotionSensors();
+                if (sensors.length === 0) {
+                    this.log.warn('No matching sensors found — nothing to set');
+                    return;
+                }
+                await Promise.all(
+                    sensors.map(sensor =>
+                        this.hueRequest(
+                            sensor.bridge,
+                            'PUT',
+                            `/resource/motion/${sensor.motionId}`,
+                            { enabled: Boolean(value) }
+                        )
+                        .then(() => {
+                            this.log(`Sensor "${sensor.name}": set enabled=${Boolean(value)}`);
+                        })
+                        .catch(error => {
+                            this.log.error(`Failed to update "${sensor.name}": ${error.message}`);
+                        })
+                    )
+                );
+            });
+
+        return [informationService, switchService];
+    }
+}
